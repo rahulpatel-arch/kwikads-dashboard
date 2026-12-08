@@ -110,6 +110,22 @@ def encrypt_for_page(plaintext, password):
 # Individual contributors shown in "Achievement by Owner" (Rahul is excluded there on request).
 IC_NAMES = ["Gaurav", "Trishun", "Tushar", "Utkrist"]
 
+# --- New tabs added 8 Dec 2026: Leaderboard, MQL->SQL Trend, Closed-Lost, Pipeline Health ---
+# Closed-Lost / re-engagement tracking uses the same active-IC convention as "Achievement by
+# Owner" (Rahul excluded as manager, Vaishak excluded as departed).
+CLOSED_LOST_OWNERS = ["gaurav1 Panchal", "Gaurav Panchal", "Trishun Tripathi", "Tushar Joshi", "Utkrist Gurung"]
+# MQL->SQL trend spans 3 quarters; only OND/JAS live in QUARTER_CFG, so AMJ is defined here too.
+MQL_TREND_QUARTERS = {
+    "AMJ": (date(2026, 4, 1), date(2026, 7, 1)),
+    "JAS": (date(2026, 7, 1), date(2026, 10, 1)),
+    "OND": (date(2026, 10, 1), date(2027, 1, 1)),
+}
+# Audit bandwidth ceiling (from Rahul's OND planning): realistic audit capacity per quarter.
+AUDIT_CAPACITY_MIN = 270
+AUDIT_CAPACITY_MAX = 330
+# Pipeline aging buckets, by days since the opportunity was created.
+AGING_BUCKETS = [("0-30 days", 0, 30), ("31-60 days", 31, 60), ("61-90 days", 61, 90), ("90+ days", 91, None)]
+
 # Focus tabs. JAS stays as a frozen quarter; OND is the live "Focus" tab.
 QUARTER_CFG = {
     "OND": {
@@ -362,6 +378,112 @@ def fetch_sf_report_summary(sf, report_id, use_count=False, exclude_owners=None)
         return None
 
 
+def build_mql_trend(sf, owner_names_sql):
+    """MQL -> SQL trend across AMJ/JAS/OND (3 definitions), plus the current quarter's MQL
+    sub-source quality breakdown. Team-wide (TEAM_OWNERS), matching the Lead Funnel tab's filter."""
+    out = {}
+    for qk, (start, end) in MQL_TREND_QUARTERS.items():
+        q = f"""
+            SELECT Status, IsConverted
+            FROM Lead
+            WHERE LeadSource LIKE 'MQL%'
+              AND CreatedDate >= {start.isoformat()}T00:00:00Z
+              AND CreatedDate < {end.isoformat()}T00:00:00Z
+              AND Owner.Name IN ('{owner_names_sql}')
+        """
+        recs = query_all(sf, q)
+        total = len(recs)
+        unqualified = converted = contacted_or_better = 0
+        for r in recs:
+            b = bucket_lead_status(r.get("Status"), r.get("IsConverted"))
+            if b == "Unqualified":
+                unqualified += 1
+            elif b == "Converted":
+                converted += 1
+                contacted_or_better += 1
+            elif b == "Contacted":
+                contacted_or_better += 1
+        out[qk] = {
+            "total": total,
+            "broadest_pct": round((total - unqualified) / total * 100, 1) if total else 0,
+            "middle_pct": round(contacted_or_better / total * 100, 1) if total else 0,
+            "narrowest_pct": round(converted / total * 100, 1) if total else 0,
+        }
+
+    start, end = MQL_TREND_QUARTERS["OND"]
+    src_q = f"""
+        SELECT COUNT(Id) cnt, LeadSource src
+        FROM Lead
+        WHERE LeadSource LIKE 'MQL%'
+          AND CreatedDate >= {start.isoformat()}T00:00:00Z
+          AND CreatedDate < {end.isoformat()}T00:00:00Z
+          AND Owner.Name IN ('{owner_names_sql}')
+        GROUP BY LeadSource
+        ORDER BY COUNT(Id) DESC
+    """
+    src_recs = query_all(sf, src_q)
+    grand_total = sum(r["cnt"] for r in src_recs) or 0
+    top = src_recs[:4]
+    other_total = grand_total - sum(r["cnt"] for r in top)
+    sub_source = [(r["src"] or "(blank)", r["cnt"], round(r["cnt"] / grand_total * 100, 1) if grand_total else 0) for r in top]
+    if other_total > 0:
+        sub_source.append(("Other MQL sources", other_total, round(other_total / grand_total * 100, 1) if grand_total else 0))
+    out["sub_source"] = sub_source
+    out["sub_source_total"] = grand_total
+    return out
+
+
+def build_closed_lost(sf, start, end):
+    """Closed-Lost reason breakdown + re-engagement tracker for the active IC team. SOQL can't
+    self-semi-join Opportunity, so the re-engagement check (lost brand now back in pipeline on
+    the same Account) is joined in Python against a fresh pull of all currently-open opps."""
+    owners_sql = "','".join(CLOSED_LOST_OWNERS)
+    reason_q = f"""
+        SELECT COUNT(Id) cnt, SUM(Kwik_Ads_Expected_ARR__c) amt, Lost_Region__c reason
+        FROM Opportunity
+        WHERE RecordType.Name = 'Kwik Ads'
+          AND StageName = 'Closed Lost'
+          AND Owner.Name IN ('{owners_sql}')
+          AND CloseDate >= {start.isoformat()}
+          AND CloseDate < {end.isoformat()}
+        GROUP BY Lost_Region__c
+        ORDER BY COUNT(Id) DESC
+    """
+    reason_recs = query_all(sf, reason_q)
+    reasons = [(r["reason"] or "(blank)", r["cnt"], r.get("amt") or 0) for r in reason_recs]
+    total_count = sum(c for _, c, _ in reasons)
+    total_amount = sum(a for _, _, a in reasons)
+
+    lost_q = f"""
+        SELECT AccountId, Account.Name, Owner.Name, CloseDate, Lost_Region__c, Kwik_Ads_Expected_ARR__c
+        FROM Opportunity
+        WHERE RecordType.Name = 'Kwik Ads'
+          AND StageName = 'Closed Lost'
+          AND Owner.Name IN ('{owners_sql}')
+          AND CloseDate >= {start.isoformat()}
+          AND CloseDate < {end.isoformat()}
+    """
+    lost_recs = query_all(sf, lost_q)
+    open_q = """
+        SELECT AccountId
+        FROM Opportunity
+        WHERE RecordType.Name = 'Kwik Ads'
+          AND StageName NOT IN ('Closed Lost', 'Go-Live')
+    """
+    open_account_ids = {r["AccountId"] for r in query_all(sf, open_q) if r.get("AccountId")}
+    re_engaged = []
+    for r in lost_recs:
+        if r.get("AccountId") in open_account_ids:
+            re_engaged.append((
+                r["Account"]["Name"] if r.get("Account") else "Unknown",
+                owner_short(r["Owner"]["Name"]) if r.get("Owner") else None,
+                r.get("Lost_Region__c") or "(blank)",
+                r.get("Kwik_Ads_Expected_ARR__c") or 0,
+                r.get("CloseDate"),
+            ))
+    return {"reasons": reasons, "total_count": total_count, "total_amount": total_amount, "re_engaged": re_engaged}
+
+
 def build_dashboard():
     sf = sf_connect()
     owner_names_sql = "','".join(sorted(set(TEAM_OWNERS.keys())))
@@ -431,7 +553,7 @@ def build_dashboard():
 
     # ================= WEIGHTED ACTIVE PIPELINE: Pitch / Pre Audit / Audit Done =================
     pipeline_q = f"""
-        SELECT Owner.Name, StageName, Kwik_Ads_Expected_ARR__c, CreatedDate
+        SELECT Account.Name, Owner.Name, StageName, Kwik_Ads_Expected_ARR__c, CreatedDate
         FROM Opportunity
         WHERE RecordType.Name = 'Kwik Ads'
           AND StageName IN ('Pitch', 'Pre Audit', 'Audit Done', 'Agreement signed')
@@ -447,13 +569,18 @@ def build_dashboard():
     carry_count = 0   # active opportunities created before OND (still INCLUDED; only used for the note)
     carry_arr = 0
     pipeline_from_str = PIPELINE_FROM.isoformat()
+    today = date.today()
+    # stage -> aging-bucket label -> count (Pipeline Health tab)
+    aging_buckets = {s: {lbl: 0 for lbl, _, _ in AGING_BUCKETS} for s in STAGE_WEIGHTS}
+    aging_flagged = []  # brands in the oldest bucket (90+ days), for the "needs attention" list
     for r in pipeline_records:
         owner = owner_short(r["Owner"]["Name"] if r.get("Owner") else None)
         stage = r.get("StageName")
         if owner is None or stage not in STAGE_WEIGHTS:
             continue
         arr = r.get("Kwik_Ads_Expected_ARR__c") or 0
-        if (r.get("CreatedDate") or "")[:10] < pipeline_from_str:
+        created_str = (r.get("CreatedDate") or "")[:10]
+        if created_str < pipeline_from_str:
             carry_count += 1
             carry_arr += arr
         stage_summary[stage]["count"] += 1
@@ -462,12 +589,20 @@ def build_dashboard():
         owner_stage_matrix[owner][stage]["earr"] += arr
         pipeline_total_count += 1
         pipeline_total_arr += arr
+        if created_str:
+            age_days = (today - datetime.strptime(created_str, "%Y-%m-%d").date()).days
+            for lbl, lo, hi in AGING_BUCKETS:
+                if age_days >= lo and (hi is None or age_days <= hi):
+                    aging_buckets[stage][lbl] += 1
+                    if lbl == "90+ days":
+                        acct = r["Account"]["Name"] if r.get("Account") else "Unknown"
+                        aging_flagged.append((acct, owner, stage, age_days, arr))
+                    break
+    aging_flagged.sort(key=lambda x: -x[3])
 
     weighted_total = sum(stage_summary[s]["earr"] * w for s, w in STAGE_WEIGHTS.items())
     for s in stage_summary:
         stage_summary[s]["weighted"] = stage_summary[s]["earr"] * STAGE_WEIGHTS[s]
-
-    today = date.today()
 
     # ================= PER-QUARTER FOCUS DATA (OND live, JAS frozen) =================
     def _stage_entries_by_owner(start_s, end_s):
@@ -1073,6 +1208,99 @@ def build_dashboard():
     pipeline_stage_values = [stage_summary[s]["earr"] for s in pipeline_stage_labels]
     pipeline_weighted_values = [stage_summary[s]["weighted"] for s in pipeline_stage_labels]
 
+    # ================= NEW TABS (8 Dec 2026): Leaderboard, MQL->SQL Trend, Closed-Lost, Pipeline Health =================
+    mql_trend = build_mql_trend(sf, owner_names_sql)
+    closed_lost = build_closed_lost(sf, QUARTER_CFG["OND"]["start"], QUARTER_CFG["OND"]["end"])
+
+    leaderboard_rows = []
+    for rep in IC_NAMES:
+        target = tgt_for(QUARTER_CFG["OND"], rep)
+        gl, arr = qdata["OND"]["ach"].get(rep, [0, 0])
+        pitches = qdata["OND"]["pitches_by"].get(rep, 0)
+        audits = qdata["OND"]["audits_by"].get(rep, 0)
+        conv = (gl / audits * 100) if audits else 0
+        pct = round(arr / target * 100, 1) if target else 0
+        leaderboard_rows.append({
+            "rep": rep, "target": target, "golives": gl, "arr": arr, "pct": pct,
+            "pitches": pitches, "audits": audits, "conv": conv,
+        })
+    leaderboard_rows.sort(key=lambda x: -x["pct"])
+
+    audits_booked = qdata["OND"]["audits"]
+    audit_capacity_pct = round(min(audits_booked / AUDIT_CAPACITY_MAX * 100, 100), 1) if AUDIT_CAPACITY_MAX else 0
+
+    def render_leaderboard_rows():
+        rows = ""
+        for r in leaderboard_rows:
+            bar_color = "var(--green)" if r["pct"] >= 100 else ("var(--gold)" if r["pct"] >= 50 else "var(--red)")
+            rows += f"""
+            <tr>
+              <td style="font-weight:700">{r['rep']}</td>
+              <td class="num-cell">{fmt_currency(r['target'])}</td>
+              <td class="num-cell">{r['golives']}</td>
+              <td class="num-cell">{fmt_currency(r['arr'])}</td>
+              <td style="min-width:150px">
+                <div class="progress-wrap" style="height:18px;margin:0">
+                  <div class="progress-fill" style="width:{min(r['pct'],100)}%;background:{bar_color}">{r['pct']}%</div>
+                </div>
+              </td>
+              <td class="num-cell">{r['pitches']}</td>
+              <td class="num-cell">{r['audits']}</td>
+              <td class="num-cell">{r['conv']:.1f}%</td>
+            </tr>"""
+        return rows
+
+    def render_mql_trend_rows():
+        rows = ""
+        for qk in ["AMJ", "JAS", "OND"]:
+            d = mql_trend[qk]
+            rows += f"""
+            <tr>
+              <td style="font-weight:700">{qk} 2026</td>
+              <td class="num-cell">{d['total']}</td>
+              <td class="num-cell">{d['broadest_pct']}%</td>
+              <td class="num-cell">{d['middle_pct']}%</td>
+              <td class="num-cell">{d['narrowest_pct']}%</td>
+            </tr>"""
+        return rows
+
+    def render_mql_subsource_rows():
+        rows = ""
+        for src, cnt, pct in mql_trend["sub_source"]:
+            rows += f'<tr><td>{src}</td><td class="num-cell">{cnt}</td><td class="num-cell">{pct}%</td></tr>'
+        return rows
+
+    def render_closed_lost_reason_rows():
+        rows = ""
+        for reason, cnt, amt in closed_lost["reasons"]:
+            pct = round(cnt / closed_lost["total_count"] * 100, 1) if closed_lost["total_count"] else 0
+            rows += f'<tr><td>{reason}</td><td class="num-cell">{cnt}</td><td class="num-cell">{pct}%</td><td class="num-cell">{fmt_currency(amt)}</td></tr>'
+        return rows
+
+    def render_re_engaged_rows():
+        if not closed_lost["re_engaged"]:
+            return '<tr><td colspan="5" style="text-align:center;color:var(--muted)">None right now — no lost brand has come back into the pipeline.</td></tr>'
+        rows = ""
+        for acct, owner, reason, amt, cdate in closed_lost["re_engaged"]:
+            rows += f'<tr><td>{acct}</td><td>{owner or ""}</td><td>{reason}</td><td class="num-cell">{fmt_currency(amt)}</td><td>{cdate}</td></tr>'
+        return rows
+
+    def render_aging_table():
+        bucket_labels = [lbl for lbl, _, _ in AGING_BUCKETS]
+        rows = ""
+        for stage in ["Pitch", "Pre Audit", "Audit Done", "Agreement signed"]:
+            cells = "".join(f'<td class="num-cell">{aging_buckets[stage][lbl]}</td>' for lbl in bucket_labels)
+            rows += f"<tr><td style='font-weight:700'>{stage}</td>{cells}</tr>"
+        return rows
+
+    def render_aging_flagged_rows():
+        if not aging_flagged:
+            return '<tr><td colspan="5" style="text-align:center;color:var(--muted)">Nothing stuck past 90 days — pipeline is current.</td></tr>'
+        rows = ""
+        for acct, owner, stage, age_days, arr in aging_flagged[:30]:
+            rows += f'<tr><td>{acct}</td><td>{owner or ""}</td><td>{stage}</td><td class="num-cell">{age_days}d</td><td class="num-cell">{fmt_currency(arr)}</td></tr>'
+        return rows
+
     chart_data_json = json.dumps({
         "focus": {LEAD_FUNNEL_QUARTER: focus_payload(LEAD_FUNNEL_QUARTER)},
         "leadPeriods": lead_periods,
@@ -1081,6 +1309,12 @@ def build_dashboard():
             for pd in lead_periods
         },
         "pipelineStages": {"labels": pipeline_stage_labels, "values": pipeline_stage_values, "weighted": pipeline_weighted_values},
+        "mqlTrend": {
+            "labels": ["AMJ", "JAS", "OND"],
+            "broadest": [mql_trend[q]["broadest_pct"] for q in ["AMJ", "JAS", "OND"]],
+            "middle": [mql_trend[q]["middle_pct"] for q in ["AMJ", "JAS", "OND"]],
+            "narrowest": [mql_trend[q]["narrowest_pct"] for q in ["AMJ", "JAS", "OND"]],
+        },
     })
 
     html_out = f"""<!DOCTYPE html>
@@ -1185,6 +1419,10 @@ def build_dashboard():
   <button class="tab-btn" data-tab="pipeline">🚦 Active Pipeline</button>
   <button class="tab-btn" data-tab="leadfunnel">📊 Lead Funnel</button>
   <button class="tab-btn" data-tab="sfreports">📁 SF Reports</button>
+  <button class="tab-btn" data-tab="leaderboard">🏆 Leaderboard</button>
+  <button class="tab-btn" data-tab="mqltrend">🔍 MQL → SQL Trend</button>
+  <button class="tab-btn" data-tab="closedlost">❌ Closed-Lost</button>
+  <button class="tab-btn" data-tab="pipehealth">⏳ Pipeline Health</button>
 </nav>
 <main>
 
@@ -1243,6 +1481,78 @@ def build_dashboard():
     <h2>📁 Salesforce Reports</h2>
     <p class="section-note">Live previews pulled via the Salesforce Reports API where the report structure allows it. If a preview isn't available, use the link to open the report directly in Salesforce.</p>
     {render_sf_report_cards(report_previews)}
+  </div>
+
+  <div class="tab-content" id="leaderboard">
+    <h2>🏆 Rep Leaderboard — OND {FOCUS_YEAR} (Live)</h2>
+    <p class="section-note">Visible to the whole team — everyone can check their own standing here without pinging Rahul. Updates automatically every sync.</p>
+    <table>
+      <tr><th>Rep</th><th style="text-align:right">Target</th><th style="text-align:right">Go-Lives</th><th style="text-align:right">ARR Achieved</th><th>% of Target</th><th style="text-align:right">Pitches</th><th style="text-align:right">Audits</th><th style="text-align:right">Audit→Go-Live</th></tr>
+      {render_leaderboard_rows()}
+    </table>
+  </div>
+
+  <div class="tab-content" id="mqltrend">
+    <h2>🔍 MQL → SQL Trend — AMJ / JAS / OND {FOCUS_YEAR} (Team)</h2>
+    <p class="section-note">Three ways to read the same funnel, since "SQL" isn't a single Salesforce status. Broadest = not yet marked Unqualified. Middle = reached Contacted or Converted. Narrowest = formally Converted to an Opportunity.</p>
+    <div class="chart-card">
+      <h2 style="margin-top:0">MQL → SQL, 3 Definitions</h2>
+      <canvas id="mqlTrendChart"></canvas>
+    </div>
+    <table>
+      <tr><th>Quarter</th><th style="text-align:right">MQL Leads</th><th style="text-align:right">Broadest</th><th style="text-align:right">Middle</th><th style="text-align:right">Narrowest</th></tr>
+      {render_mql_trend_rows()}
+    </table>
+    <h2>MQL Sub-Source Quality — OND {FOCUS_YEAR}</h2>
+    <table>
+      <tr><th>Sub-Source</th><th style="text-align:right">Leads</th><th style="text-align:right">% of MQL</th></tr>
+      {render_mql_subsource_rows()}
+    </table>
+  </div>
+
+  <div class="tab-content" id="closedlost">
+    <h2>❌ Closed-Lost Intelligence — OND {FOCUS_YEAR} (Team)</h2>
+    <p class="section-note">Excludes Rahul (manager) and Vaishak (departed), matching the Achievement by Owner convention used elsewhere on this dashboard.</p>
+    <div class="stat-row">
+      <div class="stat-card red"><div class="num">{closed_lost['total_count']}</div><div class="label">Brands Closed-Lost</div></div>
+      <div class="stat-card money"><div class="num">{fmt_currency(closed_lost['total_amount'])}</div><div class="label">Expected ARR Lost</div></div>
+      <div class="stat-card purple"><div class="num">{len(closed_lost['re_engaged'])}</div><div class="label">Re-Engaged (Back in Pipeline)</div></div>
+    </div>
+    <h2>By Reason</h2>
+    <table>
+      <tr><th>Reason</th><th style="text-align:right">Count</th><th style="text-align:right">%</th><th style="text-align:right">Expected ARR</th></tr>
+      {render_closed_lost_reason_rows()}
+    </table>
+    <h2>Re-Engaged — Lost Brands Now Back in Pipeline</h2>
+    <p class="section-note">These were marked Closed-Lost this quarter but now have a new open Opportunity on the same Account — don't count them as lost.</p>
+    <table>
+      <tr><th>Brand</th><th>Owner</th><th>Lost Reason</th><th style="text-align:right">Lost Amount</th><th>Lost Close Date</th></tr>
+      {render_re_engaged_rows()}
+    </table>
+  </div>
+
+  <div class="tab-content" id="pipehealth">
+    <h2>⏳ Pipeline Health — OND {FOCUS_YEAR} (Team)</h2>
+    <h2 style="margin-top:0">Audit Bandwidth</h2>
+    <p class="section-note">Capacity ceiling: {AUDIT_CAPACITY_MIN}–{AUDIT_CAPACITY_MAX} audits/quarter is the realistic bandwidth driving ARR this team can process.</p>
+    <div class="stat-row">
+      <div class="stat-card"><div class="num">{audits_booked}</div><div class="label">Audits Booked (OND)</div></div>
+      <div class="stat-card purple"><div class="num">{AUDIT_CAPACITY_MIN}–{AUDIT_CAPACITY_MAX}</div><div class="label">Capacity Ceiling</div></div>
+    </div>
+    <div class="progress-wrap">
+      <div class="progress-fill" style="width:{audit_capacity_pct}%">{audit_capacity_pct}% of ceiling</div>
+    </div>
+    <h2>Pipeline Aging — Days Since Created, by Stage</h2>
+    <p class="section-note">Brands sitting too long at a stage, flagged before they become closed-lost.</p>
+    <table>
+      <tr><th>Stage</th><th style="text-align:right">0-30 days</th><th style="text-align:right">31-60 days</th><th style="text-align:right">61-90 days</th><th style="text-align:right">90+ days</th></tr>
+      {render_aging_table()}
+    </table>
+    <h2>Needs Attention — Stuck 90+ Days</h2>
+    <table>
+      <tr><th>Brand</th><th>Owner</th><th>Stage</th><th style="text-align:right">Age</th><th style="text-align:right">EARR</th></tr>
+      {render_aging_flagged_rows()}
+    </table>
   </div>
 
 </main>
@@ -1439,6 +1749,23 @@ def build_dashboard():
       interaction: {{ mode: 'index', intersect: false }},
       plugins: {{ legend: {{ position: 'bottom' }}, tooltip: {{ callbacks: {{ label: ctx => ctx.dataset.label + ': ₹' + (ctx.raw/100000).toFixed(1) + 'L' }} }} }},
       scales: {{ y: {{ beginAtZero: true, ticks: {{ callback: v => '₹' + (v/100000).toFixed(0) + 'L' }} }} }}
+    }}
+  }});
+
+  new Chart(document.getElementById('mqlTrendChart'), {{
+    type: 'line',
+    data: {{
+      labels: CHART_DATA.mqlTrend.labels,
+      datasets: [
+        {{ label: 'Broadest', data: CHART_DATA.mqlTrend.broadest, borderColor: GOLD, backgroundColor: GOLD, borderWidth: 3, pointRadius: 5, fill: false, tension: 0.25 }},
+        {{ label: 'Middle', data: CHART_DATA.mqlTrend.middle, borderColor: PURPLE, backgroundColor: PURPLE, borderWidth: 3, pointRadius: 5, fill: false, tension: 0.25 }},
+        {{ label: 'Narrowest', data: CHART_DATA.mqlTrend.narrowest, borderColor: NAVY, backgroundColor: NAVY, borderWidth: 3, pointRadius: 5, fill: false, tension: 0.25 }}
+      ]
+    }},
+    options: {{
+      interaction: {{ mode: 'index', intersect: false }},
+      plugins: {{ legend: {{ position: 'bottom' }}, tooltip: {{ callbacks: {{ label: ctx => ctx.dataset.label + ': ' + ctx.raw + '%' }} }} }},
+      scales: {{ y: {{ beginAtZero: true, ticks: {{ callback: v => v + '%' }} }} }}
     }}
   }});
 </script>
